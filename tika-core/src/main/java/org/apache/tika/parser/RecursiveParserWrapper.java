@@ -101,10 +101,20 @@ public class RecursiveParserWrapper extends ParserDecorator {
 
     private final boolean catchEmbeddedExceptions;
 
+    /**
+     * Maximum nesting depth of embedded documents. A document that
+     * contains itself (e.g. a gzip or zip quine) would otherwise
+     * be parsed recursively until the stack overflows.
+     *
+     * @see <a href="https://nvd.nist.gov/vuln/detail/CVE-2019-10094">CVE-2019-10094</a>
+     */
+    private static final int MAX_DEPTH = 100;
+
     //used in naming embedded resources that don't have a name.
     private int unknownCount = 0;   
     private int maxEmbeddedResources = -1;
     private boolean hitMaxEmbeddedResources = false;
+    private int embeddedDepth = 0;
 
     /**
      * Initialize the wrapper with {@link #catchEmbeddedExceptions} set
@@ -213,13 +223,14 @@ public class RecursiveParserWrapper extends ParserDecorator {
     
 
     /**
-     * This clears the metadata list and resets {@link #unknownCount} and
-     * {@link #hitMaxEmbeddedResources}
+     * This clears the metadata list and resets {@link #unknownCount},
+     * {@link #hitMaxEmbeddedResources} and {@link #embeddedDepth}
      */
     public void reset() {
         metadatas.clear();
         unknownCount = 0;
         hitMaxEmbeddedResources = false;
+        embeddedDepth = 0;
     }
     
     /**
@@ -305,6 +316,17 @@ public class RecursiveParserWrapper extends ParserDecorator {
         public void parse(InputStream stream, ContentHandler ignore,
                 Metadata metadata, ParseContext context) throws IOException,
                 SAXException, TikaException {
+            embeddedDepth++;
+            try {
+                parseEmbedded(stream, metadata, context);
+            } finally {
+                embeddedDepth--;
+            }
+        }
+
+        private void parseEmbedded(InputStream stream,
+                Metadata metadata, ParseContext context) throws IOException,
+                SAXException, TikaException {
             //Test to see if we should avoid parsing
             if (maxEmbeddedResources > -1 && 
                     metadatas.size() >= maxEmbeddedResources) {
@@ -336,6 +358,9 @@ public class RecursiveParserWrapper extends ParserDecorator {
                 embeddedHandler = secureContentHandler;
             }
             try {
+                if (embeddedDepth >= MAX_DEPTH) {
+                    throw new SAXException("Max embedded depth reached: " + embeddedDepth);
+                }
                 super.parse(stream, embeddedHandler, metadata, context);
             } catch (SAXException e) {
                 //a zip bomb detected across the embedded documents
