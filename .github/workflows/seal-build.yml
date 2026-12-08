@@ -1,0 +1,148 @@
+name: seal-build
+
+# Authored for the sealed build: Apache Tika 1.x ships no GitHub Actions CI
+# (upstream built on Jenkins with `mvn clean install`). Two jobs:
+#  - tika-core: builds tika-core (jar + tests jar) and runs its full suite.
+#  - tika-parsers-coverage: builds tika-parsers on top of the tika-core in this
+#    tree and runs the tika-parsers test classes that exercise tika-core code
+#    paths whose regression tests upstream keeps in tika-parsers
+#    (RecursiveParserWrapper, AbstractRecursiveParserWrapperHandler,
+#    XMLReaderUtils, ParsingEmbeddedDocumentExtractor).
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+env:
+  MAVEN_VERSION: 3.8.8
+  # Non-test gates (license header audit, API-diff, dependency convergence,
+  # forbidden-API static analysis) are disabled; they never execute code.
+  MVN_GATES: >-
+    -Drat.skip=true -Dclirr.skip=true -Denforcer.skip=true
+    -Dforbiddenapis.skip=true -Dmaven.javadoc.skip=true
+    -Dmaven.source.skip=true -Dgpg.skip=true
+
+jobs:
+  tika-core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: maven
+      - name: Cache Maven distribution
+        id: mvn-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/apache-maven-${{ env.MAVEN_VERSION }}
+          key: apache-maven-${{ env.MAVEN_VERSION }}
+      - name: Install Maven
+        if: steps.mvn-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz" | tar -xz -C ~
+      - name: Add Maven to PATH
+        run: echo "$HOME/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+      - name: Build and test tika-core
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          if [ -z "$TEST_FILTER" ]; then
+            mvn -B -V -pl tika-core -am clean verify $MVN_GATES
+          else
+            mvn -B -V -pl tika-core -am clean package $MVN_GATES -Dtest="$TEST_FILTER" -DfailIfNoTests=false
+          fi
+      - name: Test report
+        if: always()
+        run: |
+          python3 - tika-core <<'EOF'
+          import glob, sys, xml.etree.ElementTree as ET
+          # Upstream @Ignore annotations that carry no message text in the 1.18 source.
+          KNOWN = {"org.apache.tika.TestXXEInXML": "class-level @Ignore in upstream Tika 1.18/1.19 source (1.18 XMLReaderUtils is not yet XXE-hardened); upstream removed that @Ignore in 1.20 together with the XXE fix"}
+          tot = fail = err = skip = 0
+          skipped = []
+          for f in sorted(glob.glob(sys.argv[1] + "/target/*-reports/TEST-*.xml")):
+              r = ET.parse(f).getroot()
+              tot += int(r.get("tests", 0)); fail += int(r.get("failures", 0))
+              err += int(r.get("errors", 0)); skip += int(r.get("skipped", 0))
+              for tc in r.iter("testcase"):
+                  s = tc.find("skipped")
+                  if s is not None:
+                      reason = (s.get("message") or (s.text or "").strip() or KNOWN.get(tc.get("classname"), "NO REASON GIVEN")).splitlines()[0]
+                      skipped.append("%s.%s: %s" % (tc.get("classname"), tc.get("name"), reason))
+          for line in skipped:
+              print("SKIPPED " + line)
+          print("TEST SUMMARY %s: tests run=%d, passed=%d, failures=%d, errors=%d, skipped=%d"
+                % (sys.argv[1], tot, tot - fail - err - skip, fail, err, skip))
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tika-core-jars
+          path: tika-core/target/tika-core-*.jar
+          if-no-files-found: error
+
+  tika-parsers-coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # tika-parsers test classes covering the tika-core sources touched by
+      # Tika security fixes (RecursiveParserWrapper, AbstractRecursiveParser-
+      # WrapperHandler, XMLReaderUtils, embedded-document extraction).
+      PARSERS_TESTS: RecursiveParserWrapperTest,CompressorParserTest,ZipParserTest,TestXMLEntityExpansion,TestXXEInXML,TestParsers,PDFParserTest,SQLite3ParserTest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: maven
+      - name: Cache Maven distribution
+        id: mvn-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/apache-maven-${{ env.MAVEN_VERSION }}
+          key: apache-maven-${{ env.MAVEN_VERSION }}
+      - name: Install Maven
+        if: steps.mvn-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz" | tar -xz -C ~
+      - name: Add Maven to PATH
+        run: echo "$HOME/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+      - name: Build tika-core + tika-parsers and run tika-parsers coverage tests
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        # !testSetup: that profile only downloads OpenNLP NER models from the
+        # network for NamedEntityParserTest, which is not in this selection.
+        run: |
+          mvn -B -V -P '!testSetup' -pl tika-parsers -am clean test $MVN_GATES \
+            -Dtest="${TEST_FILTER:-$PARSERS_TESTS}" -DfailIfNoTests=false
+      - name: Test report
+        if: always()
+        run: |
+          python3 - tika-parsers <<'EOF'
+          import glob, sys, xml.etree.ElementTree as ET
+          # Upstream @Ignore annotations that carry no message text in the 1.18 source.
+          KNOWN = {"org.apache.tika.TestXXEInXML": "class-level @Ignore in upstream Tika 1.18/1.19 source (1.18 XMLReaderUtils is not yet XXE-hardened); upstream removed that @Ignore in 1.20 together with the XXE fix"}
+          tot = fail = err = skip = 0
+          skipped = []
+          for f in sorted(glob.glob(sys.argv[1] + "/target/*-reports/TEST-*.xml")):
+              r = ET.parse(f).getroot()
+              tot += int(r.get("tests", 0)); fail += int(r.get("failures", 0))
+              err += int(r.get("errors", 0)); skip += int(r.get("skipped", 0))
+              print("%s: tests=%s failures=%s errors=%s skipped=%s" % (r.get("name"), r.get("tests"), r.get("failures"), r.get("errors"), r.get("skipped")))
+              for tc in r.iter("testcase"):
+                  s = tc.find("skipped")
+                  if s is not None:
+                      reason = (s.get("message") or (s.text or "").strip() or KNOWN.get(tc.get("classname"), "NO REASON GIVEN")).splitlines()[0]
+                      skipped.append("%s.%s: %s" % (tc.get("classname"), tc.get("name"), reason))
+          for line in skipped:
+              print("SKIPPED " + line)
+          print("TEST SUMMARY %s: tests run=%d, passed=%d, failures=%d, errors=%d, skipped=%d"
+                % (sys.argv[1], tot, tot - fail - err - skip, fail, err, skip))
+          EOF
