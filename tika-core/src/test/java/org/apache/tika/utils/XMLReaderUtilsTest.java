@@ -32,6 +32,8 @@ import java.nio.file.Files;
 import java.util.Locale;
 import java.util.NoSuchElementException;
 import java.util.concurrent.atomic.AtomicInteger;
+import javax.xml.parsers.DocumentBuilder;
+import javax.xml.parsers.SAXParser;
 import javax.xml.stream.XMLEventReader;
 import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamConstants;
@@ -46,7 +48,9 @@ import org.junit.Test;
 import org.w3c.dom.Document;
 import org.w3c.dom.Node;
 import org.w3c.dom.NodeList;
+import org.xml.sax.InputSource;
 import org.xml.sax.SAXException;
+import org.xml.sax.XMLReader;
 
 /**
  * Class to test that XMLReaderUtils defends against xxe and billion laughs.
@@ -56,6 +60,7 @@ import org.xml.sax.SAXException;
  * Please add more.
  *
  * @see <a href="https://nvd.nist.gov/vuln/detail/CVE-2025-66516">CVE-2025-66516</a>
+ * @see <a href="https://nvd.nist.gov/vuln/detail/CVE-2018-11761">CVE-2018-11761</a>
  */
 public class XMLReaderUtilsTest {
 
@@ -100,6 +105,23 @@ public class XMLReaderUtilsTest {
         xml.append("</kaboom>");
         BILLION_LAUGHS_VARIANT = xml.toString();
     }
+
+    //CVE-2018-11761: three levels of nested entities cause 1 + 10 + 100 = 111 entity expansions.
+    //That is far below the JDK's own secure-processing limit (64000), but above the
+    //default entity expansion limit (20) that XMLReaderUtils applies to its parsers.
+    private static final String NESTED_ENTITY_EXPANSION = "<?xml version=\"1.0\"?>\n" + "<!DOCTYPE lolz [\n" +
+            " <!ENTITY lol \"lol\">\n" +
+            " <!ENTITY lol1 \"&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;\">\n" +
+            " <!ENTITY lol2 \"&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;\">\n" + "]>\n" +
+            "<lolz>&lol2;</lolz>";
+
+    //1 + 10 = 11 entity expansions, below the default limit
+    private static final String ENTITY_EXPANSION_BELOW_LIMIT = "<?xml version=\"1.0\"?>\n" + "<!DOCTYPE lolz [\n" +
+            " <!ENTITY lol \"lol\">\n" +
+            " <!ENTITY lol1 \"&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;\">\n" + "]>\n" +
+            "<lolz>&lol1;</lolz>";
+
+    private static final int DEFAULT_MAX_ENTITY_EXPANSIONS = 20;
 
     private static final String[] EXTERNAL_ENTITY_XMLS = new String[]{ EXTERNAL_DTD_SIMPLE_FILE, EXTERNAL_DTD_SIMPLE_URL,
             EXTERNAL_ENTITY, EXTERNAL_LOCAL_DTD };
@@ -318,6 +340,112 @@ public class XMLReaderUtilsTest {
 
             }
         }
+    }
+
+    //CVE-2018-11761: the SAX parsers must limit entity expansions
+    @Test(timeout = 60000)
+    public void testSAXEntityExpansionLimit() throws Exception {
+        SAXParser[] parsers = new SAXParser[]{ XMLReaderUtils.getSAXParser(), new ParseContext().getSAXParser() };
+        for (SAXParser parser : parsers) {
+            try {
+                parser.parse(stream(NESTED_ENTITY_EXPANSION), new OfflineContentHandler(new ToTextContentHandler()));
+                fail("SAX parser did not limit entity expansions");
+            } catch (SAXException e) {
+                expansionLimitCheck(e);
+            }
+        }
+    }
+
+    //CVE-2018-11761: the XMLReader must limit entity expansions
+    @Test(timeout = 60000)
+    public void testXMLReaderEntityExpansionLimit() throws Exception {
+        XMLReader[] readers = new XMLReader[]{ XMLReaderUtils.getXMLReader(), new ParseContext().getXMLReader() };
+        for (XMLReader reader : readers) {
+            reader.setContentHandler(new OfflineContentHandler(new ToTextContentHandler()));
+            try {
+                reader.parse(new InputSource(stream(NESTED_ENTITY_EXPANSION)));
+                fail("XMLReader did not limit entity expansions");
+            } catch (SAXException e) {
+                expansionLimitCheck(e);
+            }
+        }
+    }
+
+    //CVE-2018-11761: the DOM builders must limit entity expansions
+    @Test(timeout = 60000)
+    public void testDOMEntityExpansionLimit() throws Exception {
+        DocumentBuilder[] builders = new DocumentBuilder[]{ XMLReaderUtils.getDocumentBuilder(),
+                XMLReaderUtils.getDocumentBuilderFactory().newDocumentBuilder(),
+                new ParseContext().getDocumentBuilder() };
+        for (DocumentBuilder builder : builders) {
+            try {
+                builder.parse(stream(NESTED_ENTITY_EXPANSION));
+                fail("DOM builder did not limit entity expansions");
+            } catch (SAXException e) {
+                expansionLimitCheck(e);
+            }
+        }
+    }
+
+    //CVE-2018-11761: StAX must not expand the entities either
+    @Test(timeout = 60000)
+    public void testStaxEntityExpansionLimit() throws Exception {
+        XMLInputFactory[] factories = new XMLInputFactory[]{ XMLReaderUtils.getXMLInputFactory(),
+                new ParseContext().getXMLInputFactory() };
+        for (XMLInputFactory factory : factories) {
+            String text = staxText(factory, NESTED_ENTITY_EXPANSION);
+            assertFalse("StAX parser expanded nested entities: " + text, text.contains("lollollol"));
+        }
+    }
+
+    //documents with a few entity expansions must still be parsed
+    @Test
+    public void testEntityExpansionsBelowLimit() throws Exception {
+        StringBuilder expected = new StringBuilder();
+        for (int i = 0; i < 10; i++) {
+            expected.append("lol");
+        }
+        ToTextContentHandler handler = new ToTextContentHandler();
+        XMLReaderUtils.getSAXParser().parse(stream(ENTITY_EXPANSION_BELOW_LIMIT), new OfflineContentHandler(handler));
+        assertEquals(expected.toString(), handler.toString());
+
+        Document doc = XMLReaderUtils.getDocumentBuilder().parse(stream(ENTITY_EXPANSION_BELOW_LIMIT));
+        assertEquals("lolz", doc.getDocumentElement().getLocalName());
+    }
+
+    //CVE-2018-11761: the limit can be configured
+    @Test(timeout = 60000)
+    public void testSetMaxEntityExpansions() throws Exception {
+        try {
+            XMLReaderUtils.setMaxEntityExpansions(1000);
+            ToTextContentHandler handler = new ToTextContentHandler();
+            XMLReaderUtils.getSAXParser().parse(stream(NESTED_ENTITY_EXPANSION), new OfflineContentHandler(handler));
+            assertEquals(300, handler.toString().length());
+            XMLReaderUtils.getDocumentBuilder().parse(stream(NESTED_ENTITY_EXPANSION));
+
+            XMLReaderUtils.setMaxEntityExpansions(10);
+            try {
+                XMLReaderUtils.getSAXParser().parse(stream(ENTITY_EXPANSION_BELOW_LIMIT),
+                        new OfflineContentHandler(new ToTextContentHandler()));
+                fail("SAX parser did not apply the configured entity expansion limit");
+            } catch (SAXException e) {
+                expansionLimitCheck(e);
+            }
+        } finally {
+            XMLReaderUtils.setMaxEntityExpansions(DEFAULT_MAX_ENTITY_EXPANSIONS);
+        }
+    }
+
+    private static ByteArrayInputStream stream(String xml) {
+        return new ByteArrayInputStream(xml.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static void expansionLimitCheck(SAXException e) throws SAXException {
+        String msg = e.getLocalizedMessage();
+        if (msg != null && (msg.contains("JAXP00010001") || msg.contains("entity expansions"))) {
+            return;
+        }
+        throw e;
     }
 
     private void limitCheck(SAXException e) throws SAXException {
