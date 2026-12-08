@@ -32,6 +32,7 @@ import java.nio.file.Files;
 import java.util.Locale;
 import java.util.NoSuchElementException;
 import java.util.concurrent.atomic.AtomicInteger;
+import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.SAXParser;
 import javax.xml.stream.XMLEventReader;
@@ -51,6 +52,7 @@ import org.w3c.dom.NodeList;
 import org.xml.sax.InputSource;
 import org.xml.sax.SAXException;
 import org.xml.sax.XMLReader;
+import org.xml.sax.helpers.DefaultHandler;
 
 /**
  * Class to test that XMLReaderUtils defends against xxe and billion laughs.
@@ -61,6 +63,7 @@ import org.xml.sax.XMLReader;
  *
  * @see <a href="https://nvd.nist.gov/vuln/detail/CVE-2025-66516">CVE-2025-66516</a>
  * @see <a href="https://nvd.nist.gov/vuln/detail/CVE-2018-11761">CVE-2018-11761</a>
+ * @see <a href="https://nvd.nist.gov/vuln/detail/CVE-2018-11796">CVE-2018-11796</a>
  */
 public class XMLReaderUtilsTest {
 
@@ -436,6 +439,101 @@ public class XMLReaderUtilsTest {
         }
     }
 
+    //CVE-2018-11796: the SAX parsers must not disclose a local file via an external general entity,
+    //even when the handler is not wrapped in an OfflineContentHandler
+    @Test
+    public void testSAXExternalEntityDoesNotDiscloseLocalFile() throws Exception {
+        File secretFile = File.createTempFile("tika-xxe-", ".txt");
+        try {
+            Files.write(secretFile.toPath(), SECRET.getBytes(StandardCharsets.UTF_8));
+            String xml = "<?xml version=\"1.0\"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM \"" +
+                    secretFile.toURI() + "\">]><foo>&xxe;</foo>";
+            assertNoSAXDisclosure(xml);
+        } finally {
+            secretFile.delete();
+        }
+    }
+
+    //CVE-2018-11796: the SAX parsers must not load an external DTD (direct or via a parameter entity),
+    //even when the handler is not wrapped in an OfflineContentHandler
+    @Test
+    public void testSAXExternalDTDIsNotLoaded() throws Exception {
+        File dtdFile = File.createTempFile("tika-xxe-", ".dtd");
+        try {
+            Files.write(dtdFile.toPath(),
+                    ("<!ENTITY leak \"" + SECRET + "\">").getBytes(StandardCharsets.UTF_8));
+            String dtdUri = dtdFile.toURI().toString();
+            String externalSubset = "<?xml version=\"1.0\" standalone=\"no\"?><!DOCTYPE foo SYSTEM \"" +
+                    dtdUri + "\"><foo>&leak;</foo>";
+            String parameterEntity = "<?xml version=\"1.0\"?><!DOCTYPE foo [<!ENTITY % pe SYSTEM \"" +
+                    dtdUri + "\"> %pe;]><foo>&leak;</foo>";
+            assertNoSAXDisclosure(externalSubset);
+            assertNoSAXDisclosure(parameterEntity);
+        } finally {
+            dtdFile.delete();
+        }
+    }
+
+    //CVE-2018-11796: the SAX parsers must not connect to attacker-controlled urls (SSRF),
+    //even when the handler is not wrapped in an OfflineContentHandler
+    @Test(timeout = 60000)
+    public void testSAXDoesNotConnectToExternalResources() throws Exception {
+        try (ServerSocket serverSocket = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))) {
+            ConnectionCounter counter = new ConnectionCounter(serverSocket);
+            Thread acceptor = new Thread(counter, "xxe-probe-acceptor");
+            acceptor.setDaemon(true);
+            acceptor.start();
+
+            String base = "http://127.0.0.1:" + serverSocket.getLocalPort();
+            String[] xmls = new String[]{
+                    "<?xml version=\"1.0\" standalone=\"no\"?><!DOCTYPE foo SYSTEM \"" + base + "/external.dtd\"><foo/>",
+                    "<?xml version=\"1.0\"?><!DOCTYPE foo [<!ENTITY bar SYSTEM \"" + base + "/entity\">]><foo>&bar;</foo>",
+                    "<?xml version=\"1.0\"?><!DOCTYPE foo [<!ENTITY % pe SYSTEM \"" + base + "/param.dtd\"> %pe;]><foo/>"
+            };
+            for (String xml : xmls) {
+                saxText(XMLReaderUtils.getSAXParser(), xml);
+                saxText(new ParseContext().getSAXParser(), xml);
+                saxText(XMLReaderUtils.getSAXParserFactory().newSAXParser(), xml);
+                assertEquals("SAX parser connected to an external url: " + xml, 0, counter.getConnections());
+            }
+        }
+    }
+
+    //CVE-2018-11796: documents that reference an external DTD must still be parsed, without fetching the DTD
+    @Test(timeout = 60000)
+    public void testSAXParsesDocumentWithExternalDTD() throws Exception {
+        try (ServerSocket serverSocket = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))) {
+            ConnectionCounter counter = new ConnectionCounter(serverSocket);
+            Thread acceptor = new Thread(counter, "xxe-probe-acceptor");
+            acceptor.setDaemon(true);
+            acceptor.start();
+
+            String xml = "<?xml version=\"1.0\" standalone=\"no\"?><!DOCTYPE foo SYSTEM \"http://127.0.0.1:" +
+                    serverSocket.getLocalPort() + "/external.dtd\"><foo>bar</foo>";
+            ToTextContentHandler handler = new ToTextContentHandler();
+            XMLReaderUtils.getSAXParser().parse(stream(xml), handler);
+            assertEquals("bar", handler.toString());
+            assertEquals("SAX parser connected to an external url", 0, counter.getConnections());
+        }
+    }
+
+    //CVE-2018-11796: every parse must apply the entity expansion limit, not only the first one
+    @Test(timeout = 60000)
+    public void testSAXEntityExpansionLimitOnRepeatedParses() throws Exception {
+        ParseContext context = new ParseContext();
+        for (int i = 0; i < 20; i++) {
+            SAXParser[] parsers = new SAXParser[]{ XMLReaderUtils.getSAXParser(), context.getSAXParser() };
+            for (SAXParser parser : parsers) {
+                try {
+                    parser.parse(stream(NESTED_ENTITY_EXPANSION), new DefaultHandler());
+                    fail("SAX parser did not limit entity expansions in parse " + i);
+                } catch (SAXException e) {
+                    expansionLimitCheck(e);
+                }
+            }
+        }
+    }
+
     private static ByteArrayInputStream stream(String xml) {
         return new ByteArrayInputStream(xml.getBytes(StandardCharsets.UTF_8));
     }
@@ -472,6 +570,47 @@ public class XMLReaderUtilsTest {
                 staxText(XMLReaderUtils.getXMLInputFactory(), xml).contains(SECRET));
         assertFalse("Vulnerable to local file read via external entity/dtd (ParseContext): " + xml,
                 staxText(new ParseContext().getXMLInputFactory(), xml).contains(SECRET));
+    }
+
+    private static void assertNoSAXDisclosure(String xml) throws Exception {
+        assertFalse("SAX parser vulnerable to local file read via external entity/dtd: " + xml,
+                saxText(XMLReaderUtils.getSAXParser(), xml).contains(SECRET));
+        assertFalse("SAX parser vulnerable to local file read via external entity/dtd (ParseContext): " + xml,
+                saxText(new ParseContext().getSAXParser(), xml).contains(SECRET));
+        assertFalse("SAX parser vulnerable to local file read via external entity/dtd (factory): " + xml,
+                saxText(XMLReaderUtils.getSAXParserFactory().newSAXParser(), xml).contains(SECRET));
+    }
+
+    /**
+     * Collects the text content a plain {@link DefaultHandler} (i.e. a handler that is
+     * <em>not</em> wrapped in an {@link OfflineContentHandler}) receives for the document.
+     * <p>
+     * The JDK's built-in parser refuses external access on its own once secure processing
+     * is enabled; parsers such as Xerces2 do not. That JAXP restriction is lifted here so that
+     * the callers exercise the hardening that XMLReaderUtils itself applies to the parser.
+     * A hardened parser may reject the document; what matters to the callers is what the
+     * parser did or did not read, so parse errors are swallowed.
+     */
+    private static String saxText(SAXParser parser, String xml) {
+        try {
+            parser.setProperty(XMLConstants.ACCESS_EXTERNAL_DTD, "all");
+        } catch (SAXException e) {
+            //parser does not support the JAXP external access restrictions
+        }
+        final StringBuilder sb = new StringBuilder();
+        try {
+            parser.parse(stream(xml), new DefaultHandler() {
+                @Override
+                public void characters(char[] ch, int start, int length) {
+                    sb.append(ch, start, length);
+                }
+            });
+        } catch (SAXException e) {
+            //expected for a hardened parser
+        } catch (IOException e) {
+            //a vulnerable parser failing to fetch the external resource
+        }
+        return sb.toString();
     }
 
     /**
