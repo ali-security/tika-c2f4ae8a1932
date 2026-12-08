@@ -28,12 +28,16 @@ import org.xml.sax.helpers.DefaultHandler;
 /**
  * StandardsExtractingContentHandler is a Content Handler used to extract
  * standard references while parsing.
- *
+ * <p>
+ * This handler relies on complex regular expressions which can be slow on some types of
+ * input data.
  */
 public class StandardsExtractingContentHandler extends ContentHandlerDecorator {
 	public static final String STANDARD_REFERENCES = "standard_references";
 	private Metadata metadata;
 	private StringBuilder stringBuilder;
+
+	private int maxBufferLength = 100000;
 	private double threshold = 0;
 
 	/**
@@ -92,7 +96,14 @@ public class StandardsExtractingContentHandler extends ContentHandlerDecorator {
 	@Override
 	public void characters(char[] ch, int start, int length) throws SAXException {
 		try {
-			String text = new String(Arrays.copyOfRange(ch, start, start + length));
+			// only the text kept for the standards analysis is bounded, the
+			// decorated handler still receives all the characters
+			int bufferLength = length;
+			if (maxBufferLength > -1) {
+				int remaining = maxBufferLength - stringBuilder.length();
+				bufferLength = remaining > length ? length : Math.max(remaining, 0);
+			}
+			String text = new String(Arrays.copyOfRange(ch, start, start + bufferLength));
 			stringBuilder.append(text);
 			super.characters(ch, start, length);
 		} catch (SAXException e) {
@@ -112,5 +123,15 @@ public class StandardsExtractingContentHandler extends ContentHandlerDecorator {
 		for (StandardReference standardReference : standards) {
 			metadata.add(STANDARD_REFERENCES, standardReference.toString());
 		}
+	}
+
+	/**
+	 * The number of characters to store in memory for checking for standards.
+	 *
+	 * If this is unbounded, the complex regular expressions can take a long time
+	 * to process some types of data.  Only increase this limit with great caution.
+	 */
+	public void setMaxBufferLength(int maxBufferLength) {
+		this.maxBufferLength = maxBufferLength;
 	}
 }
